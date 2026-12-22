@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { checkSystemHealth } from '@/lib/healthChecks';
 
 // Proxies the indexer's and backend API's own /health endpoints server-side
 // (see packages/indexer/src/server.ts's handleHealth, server/src/app.js's
@@ -22,6 +23,7 @@ export interface SubsystemHealth {
 export interface AggregateHealthResponse {
   indexer: SubsystemHealth;
   backend: SubsystemHealth;
+  rateLimiter: SubsystemHealth;
   checkedAt: number;
 }
 
@@ -73,9 +75,12 @@ export async function GET() {
     ),
   ]);
 
+  const systemHealth = checkSystemHealth();
+
   const response: AggregateHealthResponse = {
     indexer,
     backend,
+    rateLimiter: systemHealth.rateLimiter,
     checkedAt: Date.now(),
   };
 

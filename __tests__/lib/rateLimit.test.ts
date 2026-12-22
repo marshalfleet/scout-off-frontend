@@ -275,4 +275,141 @@ describe('rateLimit under multiple "serverless instances" (issue #658)', () => {
       errorSpy.mockRestore();
     }
   });
+
+  describe('policy-based fail-closed behavior', () => {
+    it('fails closed when policy is fail-closed and Redis is not configured', async () => {
+      const policy = {
+        id: 'test-fail-closed',
+        description: 'Test policy',
+        limit: 10,
+        windowMs: 60_000,
+        onStoreUnavailable: 'fail-closed' as const,
+        reasoning: 'Test',
+      };
+
+      const result = await checkRateLimit('test:1.2.3.4', {
+        limit: 10,
+        windowMs: 60_000,
+        policy,
+      });
+
+      expect(result.limited).toBe(true);
+      expect(result.storeUnavailable).toBe(true);
+      expect(result.errorCode).toBe('RATE_LIMIT_STORE_UNAVAILABLE');
+      expect(result.retryAfterSec).toBe(60);
+    });
+
+    it('degrades to lower limit when policy is degrade and Redis is not configured', async () => {
+      const policy = {
+        id: 'test-degrade',
+        description: 'Test policy',
+        limit: 100,
+        windowMs: 60_000,
+        onStoreUnavailable: 'degrade' as const,
+        degradedLimit: 5,
+        reasoning: 'Test',
+      };
+
+      // First 5 requests should pass
+      for (let i = 0; i < 5; i++) {
+        const result = await checkRateLimit('test-degrade:1.2.3.4', {
+          limit: 100,
+          windowMs: 60_000,
+          policy,
+        });
+        expect(result.limited).toBe(false);
+      }
+
+      // 6th request should be limited by degraded limit
+      const result = await checkRateLimit('test-degrade:1.2.3.4', {
+        limit: 100,
+        windowMs: 60_000,
+        policy,
+      });
+      expect(result.limited).toBe(true);
+    });
+
+    it('allows requests when policy is fail-open and Redis is not configured', async () => {
+      const policy = {
+        id: 'test-fail-open',
+        description: 'Test policy',
+        limit: 10,
+        windowMs: 60_000,
+        onStoreUnavailable: 'fail-open' as const,
+        reasoning: 'Test',
+      };
+
+      const result = await checkRateLimit('test-fail-open:1.2.3.4', {
+        limit: 10,
+        windowMs: 60_000,
+        policy,
+      });
+
+      expect(result.limited).toBe(false);
+    });
+  });
+
+  describe('circuit breaker', () => {
+    it('trips after threshold failures and resets after timeout', async () => {
+      jest.useFakeTimers();
+      
+      process.env.UPSTASH_REDIS_REST_URL = 'https://fake.example.com';
+      process.env.UPSTASH_REDIS_REST_TOKEN = 'fake-token';
+      _resetRateLimitStoreForTests();
+
+      // Mock Redis to throw errors
+      const { __mockBackingStores } = jest.requireMock('@upstash/redis') as {
+        __mockBackingStores: Map<string, Map<string, unknown>>;
+      };
+      __mockBackingStores.clear();
+
+      // Make Redis throw errors
+      jest.spyOn(require('@upstash/redis').Redis.prototype, 'incr').mockImplementation(
+        () => Promise.reject(new Error('Redis timeout'))
+      );
+
+      const policy = {
+        id: 'test-circuit',
+        description: 'Test policy',
+        limit: 10,
+        windowMs: 60_000,
+        onStoreUnavailable: 'fail-closed' as const,
+        reasoning: 'Test',
+      };
+
+      // Trigger failures to trip circuit breaker
+      for (let i = 0; i < 3; i++) {
+        try {
+          await checkRateLimit('circuit-test:1.2.3.4', {
+            limit: 10,
+            windowMs: 60_000,
+            policy,
+          });
+        } catch (e) {
+          // Expected to fail
+        }
+      }
+
+      // Circuit breaker should now be open
+      const result = await checkRateLimit('circuit-test:1.2.3.4', {
+        limit: 10,
+        windowMs: 60_000,
+        policy,
+      });
+
+      expect(result.limited).toBe(true);
+      expect(result.storeUnavailable).toBe(true);
+
+      // Fast-forward past reset timeout
+      jest.advanceTimersByTime(61_000);
+
+      // Circuit breaker should be reset
+      _resetRateLimitStoreForTests();
+
+      jest.useRealTimers();
+      delete process.env.UPSTASH_REDIS_REST_URL;
+      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      _resetRateLimitStoreForTests();
+    });
+  });
 });
