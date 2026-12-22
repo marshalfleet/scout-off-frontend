@@ -1,5 +1,7 @@
 import { Redis } from '@upstash/redis';
 import type { NextRequest } from 'next/server';
+import type { RateLimitPolicy } from './rateLimitPolicies';
+import { API_ERROR_CODES } from './apiErrorCodes';
 
 /**
  * Shared rate limiter used by API routes that need per-IP throttling
@@ -26,12 +28,18 @@ export interface RateLimitOptions {
   limit: number;
   /** Window length in milliseconds. */
   windowMs: number;
+  /** Optional policy for store unavailability behavior */
+  policy?: RateLimitPolicy;
 }
 
 export interface RateLimitResult {
   limited: boolean;
   /** Only set when `limited` is true. Seconds until the caller may retry. */
   retryAfterSec?: number;
+  /** Set when store is unavailable and policy is fail-closed */
+  storeUnavailable?: boolean;
+  /** Error code for API responses */
+  errorCode?: string;
 }
 
 interface RateLimitStore {
@@ -74,33 +82,85 @@ class RedisStore implements RateLimitStore {
   constructor(private redis: Redis) {}
 
   async increment(key: string, windowMs: number) {
-    // Fixed-window counter: INCR the key, and on the first hit in a window
-    // set an EXPIRE so it resets after `windowMs`.
-    //
-    // Tradeoff vs. a sliding window: fixed windows allow up to 2x `limit`
-    // requests across a window boundary (e.g. `limit` requests in the last
-    // instant of one window plus `limit` more in the first instant of the
-    // next). A sliding-log or sliding-window-counter algorithm avoids that
-    // at the cost of extra Redis calls/state (a sorted set per key, or two
-    // counters blended by elapsed-time weight). For per-IP abuse protection
-    // on these routes, admitting up to 2x `limit` for a brief instant at a
-    // window boundary is an acceptable tradeoff for the simplicity of a
-    // single INCR/EXPIRE pair — revisit if these limits ever need to be
-    // exact rather than "good enough to stop scripted abuse."
-    const windowSec = Math.max(1, Math.ceil(windowMs / 1000));
-    const count = await this.redis.incr(key);
-
-    if (count === 1) {
-      await this.redis.expire(key, windowSec);
-      return { count, ttlMs: windowMs };
+    // Check circuit breaker before attempting Redis operation
+    if (shouldTripCircuitBreaker()) {
+      throw new Error('Redis circuit breaker is open');
     }
 
-    const pttlMs = await this.redis.pttl(key);
-    // pttl returns -1 if the key has no TTL (shouldn't happen — we always
-    // set one on creation) and -2 if the key doesn't exist (a race with
-    // expiry). Fall back to the nominal window length in either case.
-    const ttlMs = pttlMs && pttlMs > 0 ? pttlMs : windowMs;
-    return { count, ttlMs };
+    try {
+      // Fixed-window counter: INCR the key, and on the first hit in a window
+      // set an EXPIRE so it resets after `windowMs`.
+      //
+      // Tradeoff vs. a sliding window: fixed windows allow up to 2x `limit`
+      // requests across a window boundary (e.g. `limit` requests in the last
+      // instant of one window plus `limit` more in the first instant of the
+      // next). A sliding-log or sliding-window-counter algorithm avoids that
+      // at the cost of extra Redis calls/state (a sorted set per key, or two
+      // counters blended by elapsed-time weight). For per-IP abuse protection
+      // on these routes, admitting up to 2x `limit` for a brief instant at a
+      // window boundary is an acceptable tradeoff for the simplicity of a
+      // single INCR/EXPIRE pair — revisit if these limits ever need to be
+      // exact rather than "good enough to stop scripted abuse."
+      const windowSec = Math.max(1, Math.ceil(windowMs / 1000));
+      const count = await this.redis.incr(key);
+
+      if (count === 1) {
+        await this.redis.expire(key, windowSec);
+        return { count, ttlMs: windowMs };
+      }
+
+      const pttlMs = await this.redis.pttl(key);
+      // pttl returns -1 if the key has no TTL (shouldn't happen — we always
+      // set one on creation) and -2 if the key doesn't exist (a race with
+      // expiry). Fall back to the nominal window length in either case.
+      const ttlMs = pttlMs && pttlMs > 0 ? pttlMs : windowMs;
+      return { count, ttlMs };
+    } catch (err) {
+      // Record failure for circuit breaker
+      recordCircuitBreakerFailure();
+      throw err;
+    }
+  }
+}
+
+// ── Circuit breaker for Redis runtime errors ───────────────────────────────────
+
+interface CircuitBreakerState {
+  isOpen: boolean;
+  lastFailureTime: number;
+  failureCount: number;
+}
+
+const CIRCUIT_BREAKER_CONFIG = {
+  failureThreshold: 3,
+  resetTimeoutMs: 60_000, // 1 minute
+};
+
+let circuitBreaker: CircuitBreakerState = {
+  isOpen: false,
+  lastFailureTime: 0,
+  failureCount: 0,
+};
+
+function shouldTripCircuitBreaker(): boolean {
+  const now = Date.now();
+  // Reset if timeout has passed
+  if (circuitBreaker.isOpen && now - circuitBreaker.lastFailureTime > CIRCUIT_BREAKER_CONFIG.resetTimeoutMs) {
+    circuitBreaker = {
+      isOpen: false,
+      lastFailureTime: 0,
+      failureCount: 0,
+    };
+    return false;
+  }
+  return circuitBreaker.isOpen;
+}
+
+function recordCircuitBreakerFailure(): void {
+  circuitBreaker.failureCount++;
+  circuitBreaker.lastFailureTime = Date.now();
+  if (circuitBreaker.failureCount >= CIRCUIT_BREAKER_CONFIG.failureThreshold) {
+    circuitBreaker.isOpen = true;
   }
 }
 
@@ -108,14 +168,18 @@ class RedisStore implements RateLimitStore {
 
 let cachedStore: RateLimitStore | null = null;
 let warnedMissingRedisInProd = false;
+let redisConfigured = false;
 
 function buildStore(): RateLimitStore {
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
 
   if (url && token) {
+    redisConfigured = true;
     return new RedisStore(new Redis({ url, token }));
   }
+
+  redisConfigured = false;
 
   // No Redis configured. This is expected (and fine) in local dev/test —
   // NODE_ENV !== 'production' — where a single process is the only
@@ -134,14 +198,14 @@ function buildStore(): RateLimitStore {
   // shared-across-instances guarantee back.
   if (process.env.NODE_ENV === 'production' && !warnedMissingRedisInProd) {
     warnedMissingRedisInProd = true;
-    console.error(
-      '[rateLimit] UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN are not set in ' +
-        'production. Falling back to an in-memory, per-instance rate limiter. This is ' +
-        'NOT globally authoritative: under concurrent traffic spread across N warm ' +
-        'serverless instances, the effective limit is approximately `limit * N`, not ' +
-        '`limit`. Configure Upstash Redis (see .env.example) to restore a shared, ' +
-        'globally-enforced rate limit.',
-    );
+    // Use structured logging format (JSON) for consistency with request-scoped logger
+    const logLine = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level: 'error',
+      component: 'rateLimit',
+      message: 'UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN are not set in production. Falling back to an in-memory, per-instance rate limiter. This is NOT globally authoritative: under concurrent traffic spread across N warm serverless instances, the effective limit is approximately `limit * N`, not `limit`. Configure Upstash Redis (see .env.example) to restore a shared, globally-enforced rate limit.',
+    });
+    console.error(logLine);
   }
 
   return new InMemoryStore();
@@ -162,6 +226,28 @@ function getStore(): RateLimitStore {
 export function _resetRateLimitStoreForTests(): void {
   cachedStore = null;
   warnedMissingRedisInProd = false;
+  redisConfigured = false;
+  circuitBreaker = {
+    isOpen: false,
+    lastFailureTime: 0,
+    failureCount: 0,
+  };
+}
+
+/**
+ * Get whether Redis is configured.
+ * Used by config-status and health checks.
+ */
+export function isRedisConfigured(): boolean {
+  return redisConfigured;
+}
+
+/**
+ * Get whether the circuit breaker is currently open.
+ * Used by health checks.
+ */
+export function isCircuitBreakerOpen(): boolean {
+  return circuitBreaker.isOpen;
 }
 
 // ── Public API ────────────────────────────────────────────────────────────
@@ -178,14 +264,65 @@ export async function checkRateLimit(
   key: string,
   opts: RateLimitOptions,
 ): Promise<RateLimitResult> {
+  const policy = opts.policy;
   const store = getStore();
-  const { count, ttlMs } = await store.increment(key, opts.windowMs);
 
-  if (count > opts.limit) {
-    return { limited: true, retryAfterSec: Math.ceil(ttlMs / 1000) };
+  // Handle fail-closed policy when Redis is not configured
+  if (policy?.onStoreUnavailable === 'fail-closed' && !redisConfigured) {
+    return {
+      limited: true,
+      retryAfterSec: 60,
+      storeUnavailable: true,
+      errorCode: API_ERROR_CODES.RATE_LIMIT_STORE_UNAVAILABLE,
+    };
   }
 
-  return { limited: false };
+  // Handle degrade policy when Redis is not configured
+  if (policy?.onStoreUnavailable === 'degrade' && !redisConfigured) {
+    const degradedLimit = policy.degradedLimit ?? Math.ceil(opts.limit / 10);
+    const { count, ttlMs } = await store.increment(key, opts.windowMs);
+    if (count > degradedLimit) {
+      return { limited: true, retryAfterSec: Math.ceil(ttlMs / 1000) };
+    }
+    return { limited: false };
+  }
+
+  // Normal operation with Redis or fail-open policy
+  try {
+    const { count, ttlMs } = await store.increment(key, opts.windowMs);
+
+    if (count > opts.limit) {
+      return {
+        limited: true,
+        retryAfterSec: Math.ceil(ttlMs / 1000),
+        errorCode: API_ERROR_CODES.RATE_LIMIT_EXCEEDED,
+      };
+    }
+
+    return { limited: false };
+  } catch (err) {
+    // Redis runtime error (circuit breaker tripped or network error)
+    if (policy?.onStoreUnavailable === 'fail-closed') {
+      return {
+        limited: true,
+        retryAfterSec: 60,
+        storeUnavailable: true,
+        errorCode: API_ERROR_CODES.RATE_LIMIT_STORE_UNAVAILABLE,
+      };
+    }
+
+    if (policy?.onStoreUnavailable === 'degrade') {
+      const degradedLimit = policy.degradedLimit ?? Math.ceil(opts.limit / 10);
+      const { count, ttlMs } = await new InMemoryStore().increment(key, opts.windowMs);
+      if (count > degradedLimit) {
+        return { limited: true, retryAfterSec: Math.ceil(ttlMs / 1000) };
+      }
+      return { limited: false };
+    }
+
+    // fail-open: allow the request without rate limiting
+    return { limited: false };
+  }
 }
 
 /**

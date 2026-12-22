@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { isRedisConfigured } from '@/lib/rateLimit';
 
 // Define the list of environment variables we care about
 type ConfigVar = {
@@ -30,6 +31,9 @@ const CONFIG_VARS: ConfigVar[] = [
   { name: 'NEXT_PUBLIC_APP_URL', required: false },
   { name: 'SEP10_SERVER_KEY', required: false },
   { name: 'SEP10_HOME_DOMAIN', required: false },
+  // Redis (required in production for proper rate limiting)
+  { name: 'UPSTASH_REDIS_REST_URL', required: false },
+  { name: 'UPSTASH_REDIS_REST_TOKEN', required: false },
 ];
 
 export async function GET() {
@@ -37,6 +41,17 @@ export async function GET() {
     const value = process.env[v.name];
     const present = typeof value === 'string' && value.trim().length > 0;
     return { name: v.name, required: v.required, present };
+  });
+
+  // Add Redis status as a separate item
+  const redisConfigured = isRedisConfigured();
+  const isProduction = process.env.NODE_ENV === 'production';
+  
+  result.push({
+    name: 'REDIS_STATUS',
+    required: true,
+    present: redisConfigured,
+    isProductionMisconfiguration: isProduction && !redisConfigured,
   });
 
   return NextResponse.json(result);
